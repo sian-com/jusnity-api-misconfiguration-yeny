@@ -80,11 +80,12 @@ CREATE TABLE lab_api_access_logs (
     client_id TEXT,
     endpoint TEXT NOT NULL,
     target_ref TEXT NOT NULL,
-    decision TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_misconfigured', 'denied_not_found', 'blocked_rate_limit')),
+    decision TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_misconfigured', 'denied_not_found', 'denied_invalid_request', 'blocked_rate_limit')),
     http_status INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599)
 );
 
 CREATE INDEX lab_api_access_logs_client_time ON lab_api_access_logs (client_id, occurred_at);
+CREATE INDEX lab_api_access_logs_unauth_time ON lab_api_access_logs (occurred_at) WHERE client_id IS NULL;
 
 -- 不審な利用の検知記録
 CREATE TABLE lab_api_alerts (

@@ -47,6 +47,8 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-23220}:8080"
+    security_opt:
+      - no-new-privileges:true
     networks:
       - frontend
 

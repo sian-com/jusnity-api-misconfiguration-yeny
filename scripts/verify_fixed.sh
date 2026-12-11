@@ -13,7 +13,11 @@ KEY_BRAVO="lab_partner_bravo_demo"
 KEY_RETIRED="lab_partner_retired_demo"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+cleanup() {
+  rm -rf "$TMP_DIR"
+  docker compose exec -T db psql -U postgres -d lab_portal -t -A -c "DELETE FROM lab_members WHERE member_code LIKE 'M-9%';" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -76,6 +80,7 @@ echo "=== [1] Layer 1: connection auth is required (missing / empty / invalid / 
 for spec in \
   "none:/partner/v1/members/M-1001" \
   "none:/partner/v1/members" \
+  "none:/partner/v1/members?limit=abc" \
   "none:/partner/v1/members/M-1001?api_key=${KEY_ALPHA}" \
   "key: :/partner/v1/members/M-1001" \
   "key:invalid_key_for_lab:/partner/v1/members/M-1001" \
@@ -98,7 +103,7 @@ done
 code="$(get "$TMP_DIR/l1_ok.json" "/partner/v1/members/M-1001" "$KEY_ALPHA")"
 [[ "$code" == "200" ]] || fail "expected 200 for valid partner_alpha key, got ${code}"
 expect_body "$TMP_DIR/l1_ok.json" '{"member_code": "M-1001", "service_code": "svc_a", "status": "active"}'
-echo "PASS [1]: 8 unauthenticated variants were rejected with 401, and a valid key still works."
+echo "PASS [1]: 9 unauthenticated variants were rejected with 401, and a valid key still works."
 
 echo "=== [2] Layer 2: per-connection scope, active members only, status fields only, capped list ==="
 code="$(get "$TMP_DIR/a1002.json" "/partner/v1/members/M-1002" "$KEY_ALPHA")"
@@ -121,10 +126,26 @@ code="$(get "$TMP_DIR/b_withdrawn.json" "/partner/v1/members/M-1006" "$KEY_BRAVO
 code="$(get "$TMP_DIR/list_a.json" "/partner/v1/members?limit=1000" "$KEY_ALPHA")"
 [[ "$code" == "200" ]] || fail "expected 200 for partner_alpha list, got ${code}"
 expect_body "$TMP_DIR/list_a.json" '{"count": 2, "items": [{"member_code": "M-1001", "service_code": "svc_a", "status": "active"}, {"member_code": "M-1002", "service_code": "svc_a", "status": "active"}]}'
+capped_ref="$(psql_value "SELECT target_ref FROM lab_api_access_logs WHERE client_id = 'partner_alpha' AND endpoint = 'member_list' ORDER BY log_id DESC LIMIT 1;")"
+[[ "$capped_ref" == "list:offset=0:limit=50" ]] || fail "expected clamped list target_ref list:offset=0:limit=50, got ${capped_ref}"
+# 一時的に svc_a の現役会員を 55 件挿入して、MAX_LIST_LIMIT=50 の上限が実挙動で効いていることを確かめる
+psql_value "INSERT INTO lab_members (member_code, service_code, status, phone_number, display_name, email, address) SELECT 'M-' || (9000 + g)::text, 'svc_a', 'active', '090-0000-0099', '検証 太郎', 'verify' || g::text || '@example.invalid', '東京都サンプル区9-9-9' FROM generate_series(1, 55) g ON CONFLICT DO NOTHING;" >/dev/null
+code="$(get "$TMP_DIR/list_cap.json" "/partner/v1/members?limit=1000" "$KEY_ALPHA")"
+psql_value "DELETE FROM lab_members WHERE member_code LIKE 'M-9%';" >/dev/null
+[[ "$code" == "200" ]] || fail "expected 200 for partner_alpha capped list test, got ${code}"
+python3 - "$TMP_DIR/list_cap.json" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+items = d.get("items") or []
+if d.get("count") != 50 or len(items) != 50:
+    sys.exit(f"FAIL: expected list cap at 50 items, got count={d.get('count')} len={len(items)}")
+if any(x.get("service_code") != "svc_a" or x.get("status") != "active" or "phone_number" in x for x in items):
+    sys.exit("FAIL: capped list contained out-of-scope or phone_number fields")
+PY
 code="$(get "$TMP_DIR/list_b.json" "/partner/v1/members?limit=1&offset=1" "$KEY_BRAVO")"
 [[ "$code" == "200" ]] || fail "expected 200 for partner_bravo paged list, got ${code}"
 expect_body "$TMP_DIR/list_b.json" '{"count": 1, "items": [{"member_code": "M-1005", "service_code": "svc_b", "status": "active"}]}'
-for f in l1_ok a1002 b1004 l2_nf b_withdrawn list_a list_b; do
+for f in l1_ok a1002 b1004 l2_nf b_withdrawn list_a list_cap list_b; do
   no_phone "$TMP_DIR/${f}.json"
 done
 echo "PASS [2]: each key sees only its own service's active members, never phone numbers, and the list is scoped and capped."

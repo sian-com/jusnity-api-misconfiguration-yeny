@@ -37,14 +37,31 @@ echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 30); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")==sys.argv[1] else 1)' "$SERVICE_ID" 2>/dev/null; then
-    ready_ok=1
-    break
+  if [[ -n "$resp" ]]; then
+    status_rc=0
+    printf '%s' "$resp" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if d.get("service") == sys.argv[1]:
+    if d.get("variant") == "vulnerable-main":
+        sys.exit(0)
+    sys.exit(2)
+sys.exit(1)
+' "$SERVICE_ID" 2>/dev/null || status_rc=$?
+    if [[ "$status_rc" -eq 0 ]]; then
+      ready_ok=1
+      break
+    elif [[ "$status_rc" -eq 2 ]]; then
+      fail "${SERVICE_ID} responded with unexpected variant (expected vulnerable-main): ${resp}"
+    fi
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: ${SERVICE_ID} did not become ready on ${BASE_URL} (another service may be using the port)" >&2
+  echo "ERROR: ${SERVICE_ID} (vulnerable-main) did not become ready on ${BASE_URL} (another service may be using the port)" >&2
   exit 1
 fi
 

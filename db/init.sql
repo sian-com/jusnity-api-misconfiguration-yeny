@@ -1,7 +1,20 @@
--- 教材用の架空データベース初期化スクリプト（main：接続設定に不備がある状態）
+-- 教材用の架空データベース初期化スクリプト（solution：接続設定の是正・最小権限・追記専用の記録）
 -- すべて架空データです。実在の人物・会社・サービスとは関係ありません。
 
-CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+CREATE ROLE lab_app WITH
+    LOGIN
+    PASSWORD 'lab_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
+
+REVOKE ALL ON DATABASE lab_portal FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_portal TO lab_app;
+GRANT USAGE ON SCHEMA public TO lab_app;
 
 -- 架空の決済サービス4つ（会員はいずれかのサービスに属する）
 CREATE TABLE lab_services (
@@ -41,43 +54,56 @@ INSERT INTO lab_members (member_code, service_code, status, phone_number, displa
     ('M-1012', 'svc_d', 'withdrawn', '090-0000-0012', '山本 さくら', 'sakura.y@example.invalid',    '東京都サンプル区4-1-3');
 
 -- 接続先事業者ごとの API 接続設定
---   service_scope    : 参照してよいサービス（'*' は全サービス）
---   response_profile : 'full' は電話番号まで返す／'status_only' は会員コード・サービス・状態だけ
+--   service_scope    : 参照してよいサービス（1接続につき1サービス）
+--   response_profile : 'status_only'（会員コード・サービス・状態だけ）
 --   is_active        : 失効した接続は FALSE
 CREATE TABLE lab_api_connections (
     client_id TEXT PRIMARY KEY,
-    api_key_sha256 TEXT NOT NULL UNIQUE,
-    service_scope TEXT NOT NULL,
-    response_profile TEXT NOT NULL,
+    api_key_sha256 TEXT NOT NULL UNIQUE CHECK (char_length(api_key_sha256) = 64),
+    -- 全サービス（'*'）や空の参照範囲は設定として受け付けない
+    service_scope TEXT NOT NULL REFERENCES lab_services(service_code),
+    -- 接続先に返すのは状態確認に要る項目だけ
+    response_profile TEXT NOT NULL CHECK (response_profile = 'status_only'),
     is_active BOOLEAN NOT NULL DEFAULT TRUE
 );
 
--- 設定不備（教材用）：本来は1サービス・状態確認だけの接続に、全サービス・電話番号つきの設定が入っている
+-- 是正した接続設定：1接続＝1サービス・状態確認だけ
 INSERT INTO lab_api_connections (client_id, api_key_sha256, service_scope, response_profile, is_active) VALUES
-    ('partner_alpha',   encode(sha256('lab_partner_alpha_demo'::bytea), 'hex'),   '*', 'full', TRUE),
-    ('partner_bravo',   encode(sha256('lab_partner_bravo_demo'::bytea), 'hex'),   '*', 'full', TRUE),
-    ('partner_retired', encode(sha256('lab_partner_retired_demo'::bytea), 'hex'), '*', 'full', FALSE);
+    ('partner_alpha',   encode(sha256('lab_partner_alpha_demo'::bytea), 'hex'),   'svc_a', 'status_only', TRUE),
+    ('partner_bravo',   encode(sha256('lab_partner_bravo_demo'::bytea), 'hex'),   'svc_b', 'status_only', TRUE),
+    ('partner_retired', encode(sha256('lab_partner_retired_demo'::bytea), 'hex'), 'svc_c', 'status_only', FALSE);
 
--- 接続先 API の利用記録（main では何も書かれない）
+-- 接続先 API の利用記録（電話番号・接続キーは記録しない）
 CREATE TABLE lab_api_access_logs (
     log_id BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     client_id TEXT,
     endpoint TEXT NOT NULL,
     target_ref TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    http_status INTEGER NOT NULL
+    decision TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_misconfigured', 'denied_not_found', 'blocked_rate_limit')),
+    http_status INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599)
 );
 
--- 不審な利用の検知記録（main では何も書かれない）
+CREATE INDEX lab_api_access_logs_client_time ON lab_api_access_logs (client_id, occurred_at);
+
+-- 不審な利用の検知記録
 CREATE TABLE lab_api_alerts (
     alert_id BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     client_id TEXT NOT NULL,
     alert_kind TEXT NOT NULL,
-    observed_count INTEGER NOT NULL,
-    window_seconds INTEGER NOT NULL
+    observed_count INTEGER NOT NULL CHECK (observed_count > 0),
+    window_seconds INTEGER NOT NULL CHECK (window_seconds > 0)
 );
 
-GRANT ALL ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+-- 会員台帳は4列だけ（氏名・メール・住所は読めない）。電話番号は社内向けの書き出し口のために読める
+GRANT SELECT (member_code, service_code, status, phone_number) ON lab_members TO lab_app;
+GRANT SELECT (client_id, api_key_sha256, service_scope, response_profile, is_active) ON lab_api_connections TO lab_app;
+-- 記録は追記と（偏りの集計のための）読み取りだけ。更新・削除はできない
+GRANT SELECT, INSERT ON lab_api_access_logs TO lab_app;
+GRANT SELECT, INSERT ON lab_api_alerts TO lab_app;
+GRANT USAGE ON SEQUENCE lab_api_access_logs_log_id_seq TO lab_app;
+GRANT USAGE ON SEQUENCE lab_api_alerts_alert_id_seq TO lab_app;

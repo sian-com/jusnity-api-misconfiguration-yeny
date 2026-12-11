@@ -1,0 +1,38 @@
+name: jusnity-lab-d129-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lab_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
+      # 設定不備（教材用）：接続先 API の認証を切った検証用の設定が残っている
+      LAB_PARTNER_AUTH_MODE: "off"
+    depends_on:
+      db:
+        condition: service_healthy
+    # 設定不備（教材用）：ゲートウェイを通らない API 直通ポートがホスト側に開いている
+    ports:
+      - "127.0.0.1:${LAB_DIRECT_PORT:-23221}:8000"
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${LAB_PORT:-23220}:8080"
